@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BibCheck 参考文献验证报告</title>
+<style>
+  :root {
+    --green: #22c55e; --yellow: #eab308; --red: #ef4444;
+    --bg: #f8fafc; --card: #fff; --text: #1e293b; --muted: #64748b;
+    --border: #e2e8f0;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+         background: var(--bg); color: var(--text); line-height: 1.6; padding: 2rem; }
+  .container { max-width: 1200px; margin: 0 auto; }
+  h1 { font-size: 1.5rem; margin-bottom: 0.5rem; }
+  .meta { color: var(--muted); font-size: 0.875rem; margin-bottom: 1.5rem; }
+
+  /* Summary Cards */
+  .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 1rem; margin-bottom: 2rem; }
+  .card { background: var(--card); border-radius: 8px; padding: 1.25rem; text-align: center;
+          border: 1px solid var(--border); box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
+  .card .number { font-size: 2rem; font-weight: 700; }
+  .card .label { font-size: 0.875rem; color: var(--muted); margin-top: 0.25rem; }
+  .card.total .number { color: var(--text); }
+  .card.verified .number { color: var(--green); }
+  .card.possible .number { color: var(--yellow); }
+  .card.notfound .number { color: var(--red); }
+
+  /* Progress Bar */
+  .progress-bar { height: 8px; border-radius: 4px; overflow: hidden; display: flex; margin-bottom: 2rem; background: var(--border); }
+  .progress-bar .seg { height: 100%; transition: width 0.3s; }
+  .progress-bar .seg.verified { background: var(--green); }
+  .progress-bar .seg.possible { background: var(--yellow); }
+  .progress-bar .seg.notfound { background: var(--red); }
+
+  /* Filter */
+  .filters { margin-bottom: 1rem; display: flex; gap: 0.5rem; flex-wrap: wrap; }
+  .filters button { padding: 0.4rem 1rem; border: 1px solid var(--border); border-radius: 6px;
+                     background: var(--card); cursor: pointer; font-size: 0.85rem; }
+  .filters button.active { background: var(--text); color: #fff; border-color: var(--text); }
+
+  /* Table */
+  table { width: 100%; border-collapse: collapse; background: var(--card); border-radius: 8px;
+          overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
+  th { background: #f1f5f9; text-align: left; padding: 0.75rem 1rem; font-weight: 600;
+       font-size: 0.8rem; text-transform: uppercase; color: var(--muted); cursor: pointer;
+       user-select: none; border-bottom: 1px solid var(--border); }
+  td { padding: 0.75rem 1rem; border-bottom: 1px solid var(--border); font-size: 0.9rem;
+       vertical-align: top; }
+  tr:hover { background: #f8fafc; }
+  tr:last-child td { border-bottom: none; }
+
+  /* Status Badge */
+  .badge { display: inline-block; padding: 0.2rem 0.6rem; border-radius: 12px;
+           font-size: 0.75rem; font-weight: 600; }
+  .badge.verified { background: #dcfce7; color: #166534; }
+  .badge.possible_match { background: #fef9c3; color: #854d0e; }
+  .badge.not_found { background: #fee2e2; color: #991b1b; }
+
+  .score-bar { display: inline-block; width: 60px; height: 6px; background: var(--border);
+               border-radius: 3px; overflow: hidden; vertical-align: middle; margin-right: 4px; }
+  .score-bar .fill { height: 100%; border-radius: 3px; }
+
+  .detail-row { display: none; }
+  .detail-row.show { display: table-row; }
+  .detail-row td { background: #f8fafc; padding: 1rem; }
+  .detail-content { font-size: 0.85rem; }
+  .detail-content dt { font-weight: 600; color: var(--muted); margin-top: 0.5rem; }
+  .detail-content dd { margin-left: 0; margin-bottom: 0.25rem; }
+
+  .title-cell { max-width: 350px; word-wrap: break-word; }
+  .cite-key { font-family: monospace; font-size: 0.85rem; color: var(--muted); }
+  a { color: #3b82f6; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  .footer { margin-top: 2rem; text-align: center; color: var(--muted); font-size: 0.8rem; }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>BibCheck 参考文献验证报告</h1>
+  <div class="meta">
+    输入文件: <code>{{ report.input_file }}</code> &nbsp;|&nbsp;
+    验证时间: {{ report.timestamp }} &nbsp;|&nbsp;
+    共 {{ summary.total }} 条引用
+  </div>
+
+  <!-- Summary -->
+  <div class="summary">
+    <div class="card total"><div class="number">{{ summary.total }}</div><div class="label">总计</div></div>
+    <div class="card verified"><div class="number">{{ summary.verified }}</div><div class="label">已验证</div></div>
+    <div class="card possible"><div class="number">{{ summary.possible_match }}</div><div class="label">待确认</div></div>
+    <div class="card notfound"><div class="number">{{ summary.not_found }}</div><div class="label">未找到</div></div>
+  </div>
+
+  <!-- Progress Bar -->
+  {% if summary.total > 0 %}
+  <div class="progress-bar">
+    <div class="seg verified" style="width:{{ (summary.verified / summary.total * 100)|round(1) }}%"></div>
+    <div class="seg possible" style="width:{{ (summary.possible_match / summary.total * 100)|round(1) }}%"></div>
+    <div class="seg notfound" style="width:{{ (summary.not_found / summary.total * 100)|round(1) }}%"></div>
+  </div>
+  {% endif %}
+
+  <!-- Filter Buttons -->
+  <div class="filters">
+    <button class="active" onclick="filterRows('all', this)">全部 ({{ summary.total }})</button>
+    <button onclick="filterRows('verified', this)">已验证 ({{ summary.verified }})</button>
+    <button onclick="filterRows('possible_match', this)">待确认 ({{ summary.possible_match }})</button>
+    <button onclick="filterRows('not_found', this)">未找到 ({{ summary.not_found }})</button>
+  </div>
+
+  <!-- Results Table -->
+  <table id="results-table">
+    <thead>
+      <tr>
+        <th>#</th>
+        <th>Citation Key</th>
+        <th>标题</th>
+        <th>年份</th>
+        <th>状态</th>
+        <th>匹配分数</th>
+        <th>来源</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for vr in results %}
+      <tr class="main-row" data-status="{{ vr.status }}" onclick="toggleDetail('detail-{{ loop.index }}')">
+        <td>{{ loop.index }}</td>
+        <td><span class="cite-key">{{ vr.reference.cite_key }}</span></td>
+        <td class="title-cell">{{ vr.reference.title }}</td>
+        <td>{{ vr.reference.year or '-' }}</td>
+        <td><span class="badge {{ vr.status }}">
+          {% if vr.status == 'verified' %}已验证
+          {% elif vr.status == 'possible_match' %}待确认
+          {% else %}未找到{% endif %}
+        </span></td>
+        <td>
+          {% if vr.match_score > 0 %}
+          <span class="score-bar"><span class="fill" style="width:{{ (vr.match_score * 100)|round(0) }}%;background:{% if vr.match_score >= 0.8 %}var(--green){% elif vr.match_score >= 0.5 %}var(--yellow){% else %}var(--red){% endif %}"></span></span>
+          {{ "%.2f"|format(vr.match_score) }}
+          {% else %}-{% endif %}
+        </td>
+        <td>{{ vr.best_match.source if vr.best_match else '-' }}</td>
+      </tr>
+      <tr class="detail-row" id="detail-{{ loop.index }}">
+        <td colspan="7">
+          <dl class="detail-content">
+            <dt>作者</dt>
+            <dd>{{ vr.reference.authors | join(', ') }}</dd>
+            {% if vr.reference.journal %}<dt>期刊/会议</dt><dd>{{ vr.reference.journal }}{{ ' / ' + vr.reference.booktitle if vr.reference.booktitle else '' }}</dd>{% endif %}
+            {% if vr.reference.doi %}<dt>DOI</dt><dd>{{ vr.reference.doi }}</dd>{% endif %}
+            {% if vr.best_match %}
+            <dt>最佳匹配</dt>
+            <dd>{{ vr.best_match.title }} ({{ vr.best_match.source }})</dd>
+            {% if vr.best_match.url %}<dd><a href="{{ vr.best_match.url }}" target="_blank">{{ vr.best_match.url }}</a></dd>{% endif %}
+            {% if vr.best_match.doi %}<dd>DOI: {{ vr.best_match.doi }}</dd>{% endif %}
+            {% if vr.best_match.citation_count is not none %}<dd>被引次数: {{ vr.best_match.citation_count }}</dd>{% endif %}
+            {% endif %}
+            {% if vr.discrepancies %}<dt>差异</dt>{% for d in vr.discrepancies %}<dd>{{ d }}</dd>{% endfor %}{% endif %}
+          </dl>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <div class="footer">Generated by BibCheck v0.1</div>
+</div>
+
+<script>
+function toggleDetail(id) {
+  document.getElementById(id).classList.toggle('show');
+}
+function filterRows(status, btn) {
+  document.querySelectorAll('.filters button').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.querySelectorAll('.main-row').forEach(row => {
+    const detail = row.nextElementSibling;
+    if (status === 'all' || row.dataset.status === status) {
+      row.style.display = '';
+      if (detail) detail.style.display === 'table-row' ? null : null;
+    } else {
+      row.style.display = 'none';
+      if (detail) detail.classList.remove('show');
+    }
+  });
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bibcheck-ref"
+version = "0.2.0"
+description = "BibCheck: 参考文献存在性验证工具 — 通过学术数据库 API 批量验证 BibTeX/PDF 中的参考文献"
+readme = {text = "BibCheck: Reference existence verification tool using CrossRef, DBLP, Semantic Scholar, OpenAlex and more.", content-type = "text/plain"}
+license = "MIT"
+requires-python = ">=3.9"
+authors = [{name = "BibCheck Authors"}]
+keywords = ["bibtex", "reference", "verification", "citation", "academic"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Text Processing :: Markup :: LaTeX",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = [
+    "bibtexparser>=2.0.0b9",
+    "pdfplumber>=0.10.0",
+    "requests>=2.28.0",
+    "Jinja2>=3.1.0",
+    "Flask>=3.0.0",
+    "tqdm>=4.60.0",
+    "PyYAML>=6.0",
+]
+
+[project.scripts]
+bibcheck = "bibcheck.cli:main"
+
+[tool.setuptools]
+packages = ["bibcheck", "bibcheck.apis", "bibcheck.parsers", "bibcheck.report", "bibcheck.web"]
+package-dir = {"bibcheck" = "."}
+
+[tool.setuptools.package-data]
+bibcheck = [
+    "report/templates/*.html",
+    "web/templates/*.html",
+]

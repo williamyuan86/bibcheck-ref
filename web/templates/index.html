@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BibCheck - 参考文献验证</title>
+<style>
+  :root { --primary: #3b82f6; --green: #22c55e; --yellow: #eab308; --red: #ef4444;
+          --bg: #f8fafc; --card: #fff; --text: #1e293b; --muted: #64748b; --border: #e2e8f0; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+         background: var(--bg); color: var(--text); min-height: 100vh;
+         display: flex; flex-direction: column; align-items: center; padding: 2rem; }
+
+  .header { text-align: center; margin-bottom: 2rem; }
+  .header h1 { font-size: 1.8rem; margin-bottom: 0.25rem; }
+  .header p { color: var(--muted); }
+
+  /* Upload Area */
+  .upload-area { width: 100%; max-width: 600px; border: 2px dashed var(--border);
+                 border-radius: 12px; padding: 3rem 2rem; text-align: center;
+                 background: var(--card); cursor: pointer; transition: all 0.2s; }
+  .upload-area:hover, .upload-area.dragover { border-color: var(--primary); background: #eff6ff; }
+  .upload-area input[type="file"] { display: none; }
+  .upload-area .icon { font-size: 3rem; margin-bottom: 1rem; }
+  .upload-area .hint { color: var(--muted); font-size: 0.9rem; margin-top: 0.5rem; }
+
+  /* Progress */
+  .progress-section { width: 100%; max-width: 600px; margin-top: 1.5rem; display: none; }
+  .progress-section.show { display: block; }
+  .progress-bar-wrapper { background: var(--border); border-radius: 8px; overflow: hidden; height: 10px; margin: 0.5rem 0; }
+  .progress-bar-fill { height: 100%; background: var(--primary); transition: width 0.3s; width: 0%; }
+  .progress-text { color: var(--muted); font-size: 0.85rem; text-align: center; }
+
+  /* Result */
+  .result-section { width: 100%; max-width: 900px; margin-top: 2rem; display: none; }
+  .result-section.show { display: block; }
+  .summary-cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1rem; margin-bottom: 1.5rem; }
+  .scard { background: var(--card); border-radius: 8px; padding: 1rem; text-align: center;
+           border: 1px solid var(--border); }
+  .scard .num { font-size: 1.5rem; font-weight: 700; }
+  .scard .lbl { font-size: 0.8rem; color: var(--muted); }
+
+  .actions { display: flex; gap: 0.75rem; justify-content: center; margin-bottom: 1.5rem; }
+  .btn { padding: 0.5rem 1.2rem; border-radius: 8px; border: 1px solid var(--border);
+         background: var(--card); cursor: pointer; font-size: 0.9rem; transition: all 0.15s; }
+  .btn:hover { background: var(--text); color: #fff; }
+  .btn.primary { background: var(--primary); color: #fff; border-color: var(--primary); }
+
+  .report-frame { width: 100%; border: 1px solid var(--border); border-radius: 8px;
+                  min-height: 400px; background: var(--card); }
+
+  .footer { margin-top: 3rem; color: var(--muted); font-size: 0.8rem; }
+</style>
+</head>
+<body>
+
+<div class="header">
+  <h1>BibCheck</h1>
+  <p>上传 .bib 或 .pdf 文件，验证参考文献是否真实存在</p>
+</div>
+
+<!-- Upload -->
+<div class="upload-area" id="upload-area" onclick="document.getElementById('file-input').click()">
+  <div class="icon">&#x1F4DA;</div>
+  <div>点击或拖拽文件到此处</div>
+  <div class="hint">支持 .bib 和 .pdf 文件</div>
+  <input type="file" id="file-input" accept=".bib,.pdf">
+</div>
+
+<!-- Progress -->
+<div class="progress-section" id="progress-section">
+  <div class="progress-bar-wrapper">
+    <div class="progress-bar-fill" id="progress-bar"></div>
+  </div>
+  <div class="progress-text" id="progress-text">准备中...</div>
+</div>
+
+<!-- Result -->
+<div class="result-section" id="result-section">
+  <div class="summary-cards" id="summary-cards"></div>
+  <div class="actions">
+    <button class="btn primary" onclick="viewReport('html')">查看 HTML 报告</button>
+    <button class="btn" onclick="downloadReport('md')">下载 Markdown</button>
+    <button class="btn" onclick="downloadReport('html')">下载 HTML</button>
+  </div>
+  <iframe class="report-frame" id="report-frame"></iframe>
+</div>
+
+<div class="footer">BibCheck v0.1 - 学术参考文献验证工具</div>
+
+<script>
+const uploadArea = document.getElementById('upload-area');
+const fileInput = document.getElementById('file-input');
+const progressSection = document.getElementById('progress-section');
+const progressBar = document.getElementById('progress-bar');
+const progressText = document.getElementById('progress-text');
+const resultSection = document.getElementById('result-section');
+let currentJobId = null;
+
+// Drag & Drop
+uploadArea.addEventListener('dragover', e => { e.preventDefault(); uploadArea.classList.add('dragover'); });
+uploadArea.addEventListener('dragleave', () => uploadArea.classList.remove('dragover'));
+uploadArea.addEventListener('drop', e => {
+  e.preventDefault(); uploadArea.classList.remove('dragover');
+  if (e.dataTransfer.files.length) startVerification(e.dataTransfer.files[0]);
+});
+fileInput.addEventListener('change', () => { if (fileInput.files.length) startVerification(fileInput.files[0]); });
+
+async function startVerification(file) {
+  const formData = new FormData();
+  formData.append('file', file);
+
+  progressSection.classList.add('show');
+  resultSection.classList.remove('show');
+  progressBar.style.width = '0%';
+  progressText.textContent = `正在上传 ${file.name}...`;
+
+  try {
+    const resp = await fetch('/api/verify', { method: 'POST', body: formData });
+    const data = await resp.json();
+    if (data.error) { progressText.textContent = `错误: ${data.error}`; return; }
+    currentJobId = data.job_id;
+    listenProgress(data.job_id);
+  } catch (e) { progressText.textContent = `上传失败: ${e.message}`; }
+}
+
+function listenProgress(jobId) {
+  const es = new EventSource(`/api/status/${jobId}`);
+  es.onmessage = e => {
+    const msg = JSON.parse(e.data);
+    if (msg.status === 'running') {
+      const pct = msg.total > 0 ? Math.round(msg.current / msg.total * 100) : 0;
+      progressBar.style.width = pct + '%';
+      progressText.textContent = `验证中: ${msg.current}/${msg.total} - ${msg.cite_key}`;
+    } else if (msg.status === 'completed') {
+      es.close();
+      progressBar.style.width = '100%';
+      progressText.textContent = '验证完成!';
+      showResult(msg.summary);
+    } else if (msg.status === 'failed') {
+      es.close();
+      progressText.textContent = `验证失败: ${msg.error}`;
+    }
+  };
+  es.onerror = () => { es.close(); progressText.textContent = '连接中断'; };
+}
+
+function showResult(summary) {
+  resultSection.classList.add('show');
+  document.getElementById('summary-cards').innerHTML = `
+    <div class="scard"><div class="num">${summary.total}</div><div class="lbl">总计</div></div>
+    <div class="scard"><div class="num" style="color:var(--green)">${summary.verified}</div><div class="lbl">已验证</div></div>
+    <div class="scard"><div class="num" style="color:var(--yellow)">${summary.possible_match}</div><div class="lbl">待确认</div></div>
+    <div class="scard"><div class="num" style="color:var(--red)">${summary.not_found}</div><div class="lbl">未找到</div></div>`;
+  viewReport('html');
+}
+
+function viewReport(fmt) {
+  if (!currentJobId) return;
+  document.getElementById('report-frame').src = `/api/report/${currentJobId}?format=${fmt}`;
+}
+
+function downloadReport(fmt) {
+  if (!currentJobId) return;
+  const a = document.createElement('a');
+  a.href = `/api/report/${currentJobId}?format=${fmt}`;
+  a.download = `bibcheck_report.${fmt === 'md' ? 'md' : 'html'}`;
+  a.click();
+}
+</script>
+</body>
+</html>
