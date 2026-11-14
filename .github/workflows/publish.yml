@@ -1,0 +1,86 @@
+name: Publish to PyPI
+
+# 发布方式：PyPI Trusted Publishing（OIDC），不需要在仓库里存 API token。
+# 首次使用前需要在 PyPI 配置受信发布者：
+#   https://pypi.org/manage/project/bibcheck-ref/settings/publishing/
+#   Owner:       williamyuan86
+#   Repository:  bibcheck-ref
+#   Workflow:    publish.yml
+#   Environment: pypi
+#
+# 触发：
+#   1) 推送形如 v0.2.1 的 tag —— 自动发布
+#   2) 在 Actions 页面手动 Run workflow，填入已有的 tag（例如已经打好的 v0.2.1）
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "要发布的 ref（tag 名，如 v0.2.1）"
+        required: true
+        type: string
+
+jobs:
+  build:
+    name: build and verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check tag matches package version
+        # 防住「打了 v0.2.1 的 tag 但 pyproject 还写着 0.2.0」这类事故：
+        # PyPI 不允许覆盖已发布的版本号，发错了只能改版本重发。
+        run: |
+          ref_name="${{ inputs.ref || github.ref_name }}"
+          tag_version="${ref_name#v}"
+          pkg_version=$(grep -E '^version = ' pyproject.toml | head -1 | sed -E 's/.*"(.*)".*/\1/')
+          echo "tag: $ref_name -> $tag_version"
+          echo "pyproject: $pkg_version"
+          if [ "$tag_version" != "$pkg_version" ]; then
+            echo "::error::tag 版本 ($tag_version) 与 pyproject 版本 ($pkg_version) 不一致"
+            exit 1
+          fi
+
+      - name: Build
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+
+      - name: Verify metadata
+        run: |
+          python -m pip install --upgrade twine
+          twine check dist/*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: upload to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/bibcheck-ref
+    permissions:
+      id-token: write  # OIDC，Trusted Publishing 必需
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          print-hash: true
