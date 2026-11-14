@@ -15,6 +15,21 @@
 - **Web 界面**：内置 Flask Web UI，拖拽上传即可使用
 - **YAML 配置**：可通过 `bibcheck.yaml` 自定义 API 选择、速率限制、匹配阈值等
 
+## Agent 技能（reference-audit）
+
+仓库同时提供面向 AI agent 的技能封装 `skills/reference-audit/`，把「存在性验证」升级为
+「分级校准」：结果分成 **P0 未找到 / P1 元数据不符 / P2 待确认 / OK** 四级，并给出逐字段的
+bib 值 vs 数据库值对照，附带团队署名、预印本年份、姓氏前缀等业务豁免规则。
+
+```bash
+git clone https://github.com/williamyuan86/bibcheck-ref
+cp -r bibcheck-ref/skills/reference-audit ~/.workbuddy/skills/
+```
+
+技能与库同仓维护：`tests/test_skill.py` 在 CI 里作为独立 job 运行，库的接口或数据结构一变，
+技能测试就会失败，不会出现「技能悄悄失效但没人知道」的情况。详细说明见
+`skills/reference-audit/SKILL.md`。
+
 ## Installation
 
 ```bash

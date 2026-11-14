@@ -40,6 +40,32 @@ jobs:
           bibcheck --help > /dev/null
           echo "CLI 入口正常"
 
+  skill:
+    # 技能是 bibcheck 的另一种产品形态（面向 agent 的封装）。
+    # 库的接口一变，技能可能静默失效，用户只会看到「结果不对」而不知道为什么，
+    # 所以技能必须有自己的 CI 门禁。
+    name: reference-audit skill
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+
+      - name: Skill regression tests
+        # 只测纯逻辑（分级判定、报告渲染、PDF 噪声检测），不访问学术 API，稳定可重复
+        run: python tests/test_skill.py
+
+      - name: Skill CLI smoke test
+        run: |
+          python skills/reference-audit/scripts/audit.py --help | head -5
+
   build:
     name: build sdist + wheel
     runs-on: ubuntu-latest
