@@ -234,5 +234,170 @@ class TestHelperFunctions(unittest.TestCase):
         self.assertFalse(audit.is_team_author(["Smith, John", "Doe, Jane"]))
 
 
+class TestFixFieldSurgery(unittest.TestCase):
+    """改 bib 必须是外科手术：只动目标字段，其余原样保留。"""
+
+    def test_replace_braced_field(self):
+        raw = "@article{k,\n  title = {Old Title},\n  year = {2020}\n}"
+        out = audit.replace_field(raw, "title", "New Title")
+        self.assertIn("title = {New Title}", out)
+        self.assertIn("year = {2020}", out)
+
+    def test_nested_braces_not_truncated(self):
+        """{BEHAVIOR-1K} 这类嵌套保护不能被截成半个值。"""
+        raw = "@article{k,\n  title = {{BEHAVIOR-1K}: A Benchmark},\n  year = {2023}\n}"
+        out = audit.replace_field(raw, "title", "New Title")
+        self.assertIn("title = {New Title},", out)
+        self.assertIn("year = {2023}", out)
+        # 不能残留旧值碎片
+        self.assertNotIn("BEHAVIOR", out)
+
+    def test_quoted_field(self):
+        # 原字段用引号包裹时保留引号：只换值，不擅自改书写风格
+        raw = '@article{k,\n  title = "Old",\n}'
+        out = audit.replace_field(raw, "title", "New")
+        self.assertIn('"New"', out)
+        self.assertNotIn('"Old"', out)
+
+    def test_insert_missing_field(self):
+        raw = "@article{k,\n  title = {T}\n}"
+        out = audit.replace_field(raw, "doi", "10.1/x")
+        self.assertIn("doi = {10.1/x}", out)
+        self.assertEqual(out.count("{"), out.count("}"))
+
+    def test_escape_breaks_latex_chars(self):
+        self.assertEqual(audit._escape_latex("A & B"), r"A \& B")
+        self.assertEqual(audit._escape_latex(r"A \& B"), r"A \& B")  # 不重复转义
+        self.assertEqual(audit._escape_latex("100%"), r"100\%")
+
+
+class TestFixPlanning(unittest.TestCase):
+    """修什么、不修什么，是这套功能最容易出错的地方。"""
+
+    def _finding(self, ref, status, score, best):
+        return audit.classify(ref, make_result(ref, status, score, best))
+
+    def test_p0_never_fixed(self):
+        ref = RawReference(cite_key="ghost", title="Ghost", year=2020)
+        f = self._finding(ref, "not_found", 0.0, None)
+        self.assertEqual(audit.plan_entry_fix(f, ("title", "year")), [])
+
+    def test_preprint_year_not_fixed(self):
+        """bib 2024 / 数据库 2022：用户可能刻意引正式发表年，不能改。"""
+        ref = RawReference(
+            cite_key="crc", title="Conformal Risk Control",
+            authors=["Angelopoulos, A."], year=2024,
+        )
+        best = APIResult(
+            source="openalex", title="Conformal Risk Control",
+            authors=["A. Angelopoulos"], year=2022,
+        )
+        f = self._finding(ref, "verified", 0.90, best)
+        plan = audit.plan_entry_fix(f, ("title", "year"))
+        self.assertEqual(plan, [], f"不应修预印本年份，实际计划：{plan}")
+
+    def test_outdated_year_fixed(self):
+        """bib 2019 / 数据库 2023：bib 过时，应更正。"""
+        ref = RawReference(
+            cite_key="old", title="Some Paper",
+            authors=["Smith, J."], year=2019,
+        )
+        best = APIResult(
+            source="openalex", title="Some Paper",
+            authors=["J. Smith"], year=2023,
+        )
+        f = self._finding(ref, "verified", 0.95, best)
+        plan = audit.plan_entry_fix(f, ("year",))
+        self.assertEqual(len(plan), 1)
+        self.assertEqual(plan[0][0], "year")
+        self.assertEqual(plan[0][2], 2023)
+
+    def test_high_similarity_title_untouched(self):
+        """只差大小写/标点时不该动，避免破坏作者的排版意图。"""
+        ref = RawReference(
+            cite_key="t", title="Deep Learning", authors=["LeCun, Y."], year=2015,
+        )
+        best = APIResult(
+            source="openalex", title="Deep learning", authors=["Y. LeCun"], year=2015,
+        )
+        f = self._finding(ref, "verified", 0.99, best)
+        self.assertEqual(audit.plan_entry_fix(f, ("title",)), [])
+
+    def test_doi_added_when_missing(self):
+        ref = RawReference(
+            cite_key="d", title="Paper", authors=["Smith, J."], year=2020,
+        )
+        best = APIResult(
+            source="openalex", title="Paper", authors=["J. Smith"], year=2020,
+            doi="10.1000/xyz",
+        )
+        f = self._finding(ref, "verified", 1.0, best)
+        plan = audit.plan_entry_fix(f, ("doi",))
+        self.assertEqual(plan[0][0], "doi")
+        self.assertEqual(plan[0][2], "10.1000/xyz")
+
+
+class TestApplyFixesEndToEnd(unittest.TestCase):
+    """端到端：写一个 bib，跑修复，检查文件同时被正确改和正确保留。"""
+
+    def test_apply_and_preserve(self):
+        import tempfile
+
+        bib = """@article{good2020,
+  title = {A Completely Fine Title},
+  author = {Smith, John},
+  year = {2020}
+}
+
+@inproceedings{bad2023,
+  title = {Truncated Title},
+  author = {Li, Chengshu},
+  year = {2023},
+  booktitle = {Some Venue}
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "refs.bib")
+            out = os.path.join(tmp, "refs.fixed.bib")
+            with open(src, "w", encoding="utf-8") as fh:
+                fh.write(bib)
+
+            ref_bad = RawReference(
+                cite_key="bad2023", title="Truncated Title",
+                authors=["Li, Chengshu"], year=2023,
+            )
+            best_bad = APIResult(
+                source="openalex",
+                title="Truncated Title: A Much Longer Subtitle That Was Dropped",
+                authors=["Chengshu Li"], year=2023,
+            )
+            ref_good = RawReference(
+                cite_key="good2020", title="A Completely Fine Title",
+                authors=["Smith, John"], year=2020,
+            )
+            best_good = APIResult(
+                source="openalex", title="A Completely Fine Title",
+                authors=["John Smith"], year=2020,
+            )
+
+            findings = [
+                audit.classify(ref_bad, make_result(ref_bad, "verified", 0.88, best_bad)),
+                audit.classify(ref_good, make_result(ref_good, "verified", 1.0, best_good)),
+            ]
+
+            applied = audit.apply_fixes(src, findings, ("title", "year"), out)
+            self.assertEqual(len(applied), 1)
+            self.assertEqual(applied[0][0], "bad2023")
+
+            with open(out, encoding="utf-8") as fh:
+                fixed = fh.read()
+
+            self.assertIn("A Much Longer Subtitle", fixed)   # 该改的改了
+            self.assertIn("booktitle = {Some Venue}", fixed)  # 其他字段没丢
+            self.assertIn("A Completely Fine Title", fixed)   # 没问题的条目没动
+            self.assertEqual(fixed.count("{"), fixed.count("}"))
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

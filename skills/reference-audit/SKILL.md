@@ -127,6 +127,43 @@ python scripts/audit.py refs.bib --openalex-mailto you@example.com
 反之，**标题相似度低但作者、年份都对得上**（报告里 `corroborated` 分支）是抄错标题的
 强信号——人是同一批、年份也对，只是标题不同，基本可以确定是笔误。
 
+### 第 4 步：按需自动修复（可选）
+
+确认报告后，可让技能按数据库记录生成修正版：
+
+```bash
+# 默认只修标题和明确过时的年份，输出 <name>.fixed.bib，不动原文件
+python scripts/audit.py refs.bib --fix
+
+# 顺带补全缺失的 DOI
+python scripts/audit.py refs.bib --fix --fix-fields title,year,doi
+
+# 直接覆盖原文件（会先备份为 refs.bib.bak）
+python scripts/audit.py refs.bib --fix --in-place
+```
+
+**修什么、不修什么** —— 这是安全边界，不要随意放宽：
+
+| 字段 | 默认 | 触发条件 |
+|---|---|---|
+| `title` | ✅ | 相似度 < 0.95 才改；只差大小写/标点的保持不动，避免破坏作者的排版意图 |
+| `year` | ✅ | 仅当 bib 比数据库**旧**；bib 更新且差 ≤3 年视为预印本，不修 |
+| `doi` | ❌ | 需显式 `--fix-fields ...,doi`；只在 bib 缺 DOI 时补，不覆盖已有值 |
+| `author` | ❌ | **永不自动改**：数据库返回完整名单（RT-2 54 人、DROID 98 人），且姓名格式转换易错 |
+| `venue` | ❌ | **永不自动改**：期刊/会议名在数据库里多为缩写，覆盖反而降质 |
+
+P0（未找到）**永远不修**——数据库里没有可信来源，改了就是编造。
+
+实现是「外科手术式替换」：定位目标字段的值区间，只换值，注释、字段顺序、
+手工对齐的缩进全部保留。实测 73 条的 bib 只改动 2 行，其余 71 条一字未动。
+
+修复后建议再跑一次校验确认收敛：
+
+```bash
+python scripts/audit.py out/refs.fixed.bib
+# 预期：P1 归零，P2 可能因作者名单问题保留
+```
+
 ## 参数速查
 
 | 参数 | 默认 | 说明 |
@@ -139,6 +176,9 @@ python scripts/audit.py refs.bib --openalex-mailto you@example.com
 | `--title-threshold` | `0.85` | 标题相似度阈值，低于此值判为改写 |
 | `--author-threshold` | `0.80` | 作者覆盖率阈值 |
 | `--openalex-mailto` | 环境变量 | polite pool 邮箱 |
+| `--fix` | 关闭 | 生成修正后的 bib |
+| `--fix-fields` | `title,year` | 要修的字段，可加 `doi` |
+| `--in-place` | 关闭 | 覆盖原文件（先备份 `.bak`） |
 
 阈值调低会提高召回、增加误报；调高反之。投稿前的严格模式可用
 `--title-threshold 0.92 --author-threshold 0.9`。
@@ -147,6 +187,8 @@ python scripts/audit.py refs.bib --openalex-mailto you@example.com
 
 - `<name>.audit.md`：分级报告，含每条问题条目的 bib 值 vs 数据库值对照、DOI、链接
 - `<name>.audit.json`：结构化结果，字段 `level / status / score / problems / bib / api`
+- `<name>.fixed.bib`：修正后的 bib（仅 `--fix`）
+- `<name>.fix.md`：逐字段变更清单，含原值、更正后、依据
 
 ## 资源
 

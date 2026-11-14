@@ -27,6 +27,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sys
 import unicodedata
 from dataclasses import dataclass, field
@@ -290,6 +291,192 @@ def pdf_extraction_quality(findings: List[Finding]) -> Tuple[int, List[str]]:
     return len(noisy), noisy
 
 
+# ---------------------------------------------------------------- 自动修复
+
+# 允许自动修正的级别。P0 没有可信来源（数据库里根本没这条），永远不碰。
+FIXABLE_LEVELS = (P1, P2)
+
+# 标题相似度高于此值就不动：剩下的差异通常是大小写、连字符、标点，
+# 强行覆盖反而可能把作者自己调过的排版改坏。
+TITLE_FIX_THRESHOLD = 0.95
+
+# 默认修的字段。作者名单默认不在其中：数据库返回的是完整名单
+# （RT-2 54 位、DROID 98 位），直接塞进 bib 会把条目撑爆，
+# 而且姓名格式（"Last, First" vs "First Last"）转换容易出错。
+DEFAULT_FIX_FIELDS = ("title", "year")
+
+
+def _escape_latex(text: str) -> str:
+    """转义会破坏 LaTeX 编译的字符，已经是 \\& 这种形式的不重复转义。"""
+    return re.sub(r"(?<!\\)([&%#_])", r"\\\1", text)
+
+
+def _find_field_span(raw: str, field: str):
+    """在 bib entry 原文里定位字段值的跨度，返回 (start, end) 或 None。
+
+    花括号按深度配对，避免把 `{CNN}` 这类嵌套截断成半个值。
+    """
+    m = re.search(
+        r"(?<![A-Za-z0-9_])" + re.escape(field) + r"\s*=\s*", raw, re.IGNORECASE
+    )
+    if not m:
+        return None
+
+    i = m.end()
+    if i >= len(raw):
+        return None
+
+    if raw[i] == "{":
+        depth = 0
+        for j in range(i, len(raw)):
+            if raw[j] == "{":
+                depth += 1
+            elif raw[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    return (i + 1, j)
+        return None
+
+    if raw[i] == '"':
+        j = raw.find('"', i + 1)
+        return (i + 1, j) if j > 0 else None
+
+    m2 = re.match(r"[^,}\n]+", raw[i:])
+    return (i, i + len(m2.group(0))) if m2 else None
+
+
+def _insert_field(raw: str, field: str, value: str) -> str:
+    """字段原本不存在时，插到 entry 末尾（保持 bib 合法）。"""
+    idx = raw.rfind("}")
+    if idx < 0:
+        return raw
+    head = raw[:idx].rstrip()
+    if not head.endswith(","):
+        head += ","
+    return f"{head}\n  {field} = {{{value}}},\n}}"
+
+
+def replace_field(raw: str, field: str, value: str) -> str:
+    """只替换目标字段的值，其余内容（注释、缩进、字段顺序）原样保留。"""
+    span = _find_field_span(raw, field)
+    if span is None:
+        return _insert_field(raw, field, value)
+    start, end = span
+    return raw[:start] + value + raw[end:]
+
+
+def plan_entry_fix(finding: Finding, fields) -> List[Tuple[str, object, object, str]]:
+    """为单条 finding 生成字段级修改计划。
+
+    返回 [(field, 旧值, 新值, 依据)]，空列表表示这条不需要/不适合自动修。
+    """
+    plan: List[Tuple[str, object, object, str]] = []
+    # P0 没有可信来源；其余级别的条目只要数据库给了信息就可以参与修复。
+    if finding.level == P0 or not finding.api_values:
+        return plan
+
+    bib, api = finding.bib_values, finding.api_values
+
+    if "title" in fields and finding.level in FIXABLE_LEVELS:
+        old_title = bib.get("title") or ""
+        new_title = api.get("title") or ""
+        if old_title and new_title:
+            sim = similarity(old_title, new_title)
+            if sim < TITLE_FIX_THRESHOLD:
+                plan.append(("title", old_title, new_title, f"标题相似度 {sim:.2f}，按数据库更正"))
+
+    if "year" in fields and finding.level in FIXABLE_LEVELS:
+        old_year, new_year = bib.get("year"), api.get("year")
+        if old_year and new_year and abs(int(old_year) - int(new_year)) > 1:
+            # bib 更新且差 ≤3 年 → 预印本，用户可能刻意引用正式发表年，不修
+            if not (int(old_year) > int(new_year) and int(old_year) - int(new_year) <= 3):
+                plan.append(("year", old_year, new_year, "bib 年份比数据库旧，按数据库更正"))
+
+    if "doi" in fields:
+        old_doi = (bib.get("doi") or "").strip()
+        new_doi = (api.get("doi") or "").strip()
+        if not old_doi and new_doi:
+            plan.append(("doi", "", new_doi, "bib 缺 DOI，从数据库补全"))
+
+    return plan
+
+
+def apply_fixes(
+    bib_path: str,
+    findings: List[Finding],
+    fields,
+    out_path: str,
+) -> List[Tuple[str, List[Tuple[str, object, object, str]]]]:
+    """按修复计划重写 bib，返回实际应用的变更列表。
+
+    用原文片段替换而不是重新序列化整个库：bib 里的注释、字段顺序、
+    手工对齐的缩进都能保留下来，diff 也干净。
+    """
+    from bibcheck.parsers.bibtex_parser import parse_bibtex_file
+
+    refs = {r.cite_key: r for r in parse_bibtex_file(bib_path)}
+    with open(bib_path, encoding="utf-8") as fh:
+        content = fh.read()
+
+    applied: List[Tuple[str, List[Tuple[str, object, object, str]]]] = []
+
+    for finding in findings:
+        if finding.level not in FIXABLE_LEVELS:
+            continue
+        ref = refs.get(finding.cite_key)
+        if ref is None or not ref.raw_bibtex:
+            continue
+
+        plan = plan_entry_fix(finding, fields)
+        if not plan:
+            continue
+
+        new_raw = ref.raw_bibtex
+        for field, _old, new, _reason in plan:
+            value = _escape_latex(str(new)) if field == "title" else str(new)
+            new_raw = replace_field(new_raw, field, value)
+
+        if new_raw != ref.raw_bibtex and ref.raw_bibtex in content:
+            content = content.replace(ref.raw_bibtex, new_raw, 1)
+            applied.append((finding.cite_key, plan))
+
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+
+    return applied
+
+
+def render_fix_markdown(
+    applied: List[Tuple[str, List[Tuple[str, object, object, str]]]],
+    out_path: str,
+    fields,
+) -> str:
+    lines = [
+        "# 参考文献自动修复清单",
+        "",
+        f"- **输出文件**：`{out_path}`",
+        f"- **修复字段**：{', '.join(fields)}",
+        f"- **条目数**：{len(applied)}",
+        "",
+    ]
+    if not applied:
+        lines.append("没有可自动修复的条目。")
+        return "\n".join(lines)
+
+    lines.append("| Citation Key | 字段 | 原值 | 更正为 | 依据 |")
+    lines.append("|---|---|---|---|---|")
+    for key, plan in applied:
+        for field, old, new, reason in plan:
+            old_s = str(old).replace("|", "\\|")[:60]
+            new_s = str(new).replace("|", "\\|")[:60]
+            lines.append(f"| `{key}` | {field} | {old_s} | {new_s} | {reason} |")
+
+    lines.append("")
+    lines.append("> 作者名单、会议/期刊名不在默认修复范围内：数据库返回的是完整作者名单，")
+    lines.append("> 直接写入会撑爆条目，且姓名格式转换易出错。这些请人工核对。")
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------- 报告生成
 
 
@@ -397,6 +584,18 @@ def main() -> int:
     ap.add_argument("--openalex-mailto", default=os.environ.get("OPENALEX_MAILTO"),
                     help="OpenAlex polite pool 邮箱（可走 OPENALEX_MAILTO 环境变量）")
     ap.add_argument("--quiet", action="store_true", help="不打印进度")
+    ap.add_argument(
+        "--fix", action="store_true",
+        help="按数据库记录生成修正后的 bib（默认只改标题与明确过时的年份）",
+    )
+    ap.add_argument(
+        "--fix-fields", default=",".join(DEFAULT_FIX_FIELDS),
+        help=f"要修复的字段，逗号分隔（默认 {','.join(DEFAULT_FIX_FIELDS)}；可选 doi）",
+    )
+    ap.add_argument(
+        "--in-place", action="store_true",
+        help="直接覆盖原 bib（会先备份为 .bak）。默认写到 <name>.fixed.bib",
+    )
     args = ap.parse_args()
 
     if not os.path.exists(args.input_file):
@@ -486,6 +685,27 @@ def main() -> int:
         with open(json_path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
         print(f"JSON  报告: {json_path}")
+
+    if args.fix:
+        fields = tuple(f.strip() for f in args.fix_fields.split(",") if f.strip())
+        if args.in_place:
+            backup = args.input_file + ".bak"
+            shutil.copy2(args.input_file, backup)
+            out_bib = args.input_file
+            print(f"\n已备份原文件: {backup}")
+        else:
+            out_bib = os.path.join(args.output_dir, f"{stem}.fixed.bib")
+
+        applied = apply_fixes(args.input_file, findings, fields, out_bib)
+        fix_md_path = os.path.join(args.output_dir, f"{stem}.fix.md")
+        with open(fix_md_path, "w", encoding="utf-8") as fh:
+            fh.write(render_fix_markdown(applied, out_bib, fields))
+
+        print(f"修正后 bib: {out_bib}")
+        print(f"修复清单  : {fix_md_path}")
+        print(f"自动修复  : {len(applied)} 条（字段：{', '.join(fields)}）")
+        if not applied:
+            print("           没有可自动修复的条目；P0 与作者名单仍需人工处理")
 
     print(
         f"\n总计 {len(findings)} | 未找到 {counts[P0]} | 元数据不符 {counts[P1]} | "
