@@ -133,7 +133,7 @@
         <td class="title-cell">{{ vr.reference.title }}</td>
         <td>{{ vr.reference.year or '-' }}</td>
         <td><span class="badge {{ vr.status }}">
-          {% if vr.status == 'verified' %}已验证
+          {% if vr.status == 'verified' %}已验证{% if vr.discrepancies %} &#x26A0;&#xFE0F;{% endif %}
           {% elif vr.status == 'possible_match' %}待确认
           {% else %}未找到{% endif %}
         </span></td>
